@@ -12295,6 +12295,40 @@ def render_quantitative_tab() -> None:
 # ============================================================================
 # SIDEBAR
 # ============================================================================
+def _check_ollama_available() -> Dict[str, Any]:
+    """Probe the local Ollama server and return a discovery payload for the
+    sidebar VLM dropdown.
+
+    Returns a dict shaped ``{"running": bool, "models": {tag: size_gb}}``
+    so a caller can iterate ``models.items()`` to build selectbox options.
+    The ``models`` dict is empty when the server is down or unreachable.
+    """
+    ollama_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    try:
+        resp = requests.get(f"{ollama_url}/api/tags", timeout=3)
+        if resp.status_code != 200:
+            return {"running": False, "models": {}}
+        data = resp.json()
+        models: Dict[str, float] = {}
+        for m in data.get("models", []):
+            tag = m.get("name") or m.get("model") or ""
+            if not tag:
+                continue
+            # Ollama reports bytes in details.size; fall back to 0.0 if absent.
+            size_bytes = 0
+            details = m.get("details") or {}
+            try:
+                size_bytes = int(details.get("size", 0))
+            except (TypeError, ValueError):
+                size_bytes = 0
+            models[tag] = round(size_bytes / (1024 ** 3), 2)
+        return {"running": True, "models": models}
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        return {"running": False, "models": {}}
+    except Exception:
+        return {"running": False, "models": {}}
+
+
 def render_sidebar() -> None:
     with st.sidebar:
         st.header("⚙️ Configuration v7.0 (QDWA)")
@@ -12922,26 +12956,79 @@ def render_sidebar() -> None:
         else:
             st.session_state["vlm_latex_context"] = ""
 
-        # VLM Backend Selection for Manuscript Processing
+        # ========================================================================
+        # 📎 Manuscript & Figures Context (VLM) - DYNAMIC OLLAMA DROPDOWN
+        # (section header/divider rendered above; this block builds the
+        #  backend selector and the "Process Manuscript with VLM" button)
+        # ========================================================================
+
+        # --- DYNAMIC OLLAMA VLM BACKEND SELECTION ---
         st.sidebar.markdown("##### 🖥️ VLM Backend for Manuscript")
-        vlm_backend = st.sidebar.radio(
-            "Select VLM Backend:",
-            ["Ollama (qwen2.5-vl:32b)", "HuggingFace (Qwen/Qwen2.5-VL-32B-Instruct)"],
-            index=0,
-            key="sidebar_vlm_backend"
+
+        # 1. Fetch live Ollama models using the helper above
+        ollama_info = _check_ollama_available()
+
+        vlm_options = {}
+        if ollama_info["running"]:
+            # Dynamically add ALL available Ollama models
+            for tag, size_gb in ollama_info["models"].items():
+                vlm_options[f"🟢 [Ollama] {tag} ({size_gb:.1f} GB)"] = {
+                    "backend": "ollama",
+                    "tag": tag,
+                }
+
+        # Always provide HuggingFace fallback
+        vlm_options["🔵 [HF] Qwen/Qwen2.5-VL-32B-Instruct (~20 GB VRAM)"] = {
+            "backend": "hf",
+            "tag": "Qwen/Qwen2.5-VL-32B-Instruct",
+        }
+
+        # Determine default index (prefer first Ollama model if available)
+        default_idx = 0 if ollama_info["running"] else len(vlm_options) - 1
+
+        # 2. Render the dropdown with a UNIQUE key
+        selected_vlm_display = st.sidebar.selectbox(
+            "Select VLM model:",
+            options=list(vlm_options.keys()),
+            index=default_idx,
+            key="sidebar_vlm_backend_select",  # <-- UNIQUE KEY to avoid StreamlitAPIException
         )
-        st.session_state["sidebar_vlm_backend"] = "ollama" if "Ollama" in vlm_backend else "hf"
+
+        # 3. Safely update session state using DIFFERENT keys
+        selected_vlm_entry = vlm_options[selected_vlm_display]
+        st.session_state["sidebar_vlm_backend_type"] = selected_vlm_entry["backend"]
+        st.session_state["sidebar_vlm_model_tag"] = selected_vlm_entry["tag"]
+
+        # 4. Map to existing expected keys for backward compatibility with Q&A tabs
+        st.session_state['selected_vlm_backend'] = selected_vlm_entry["backend"]
+        st.session_state['selected_vlm_model'] = selected_vlm_entry["tag"]
+
+        if selected_vlm_entry["backend"] == "ollama":
+            st.sidebar.success(f"✅ Using local Ollama: `{selected_vlm_entry['tag']}`")
+        else:
+            st.sidebar.info("ℹ️ Using HuggingFace (requires ~20GB VRAM at 4-bit).")
 
         if st.sidebar.button("🧠 Process Manuscript with VLM", key="process_vlm_manuscript_btn"):
             with st.sidebar.spinner("Processing manuscript figures and text..."):
                 images = st.session_state.get("vlm_image_inputs", [])
                 latex = st.session_state.get("vlm_latex_context", "")
-                backend = st.session_state.get("sidebar_vlm_backend", "ollama")
+                backend = st.session_state.get("sidebar_vlm_backend_type", "ollama")
+                model_tag = st.session_state.get("sidebar_vlm_model_tag", None)
 
                 if not images and not latex.strip():
                     st.sidebar.warning("Please upload at least one image or text file.")
                 else:
-                    analyzer = LaserVLMContextAnalyzer(backend=backend)
+                    # Build analyzer with the dynamically selected tag.
+                    if backend == "ollama":
+                        analyzer = LaserVLMContextAnalyzer(
+                            backend="ollama",
+                            ollama_vlm_tag=model_tag,
+                        )
+                    else:
+                        analyzer = LaserVLMContextAnalyzer(
+                            backend="hf",
+                            model_name=model_tag,
+                        )
                     captions = []
                     embeddings = []
                     for i, img in enumerate(images):
