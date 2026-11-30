@@ -3151,6 +3151,30 @@ class LaserVLMContextAnalyzer:
             st.error(f"VLM analysis failed: {e}")
             return {"text_caption": f"Error: {e}", "context_embedding": None}
 
+    # -- Text-only reasoning (HF path) ------------------------------------
+    # Used by the Transformer VLM Reasoning tab for grounded scientific
+    # reasoning over a graph path. Reuses the SAME multi-billion VLM the
+    # sidebar selected (Qwen2.5-VL-32B by default), driven text-in/text-out
+    # so the reasoning tab does not require an image to be attached.
+    def _generate_text(self, prompt: str, max_new_tokens: int = 2048) -> str:
+        """Generate text from a text-only prompt using the loaded HF VLM."""
+        if self.backend != "hf":
+            raise RuntimeError("_generate_text only supports the HuggingFace backend.")
+        if not self._loaded:
+            self._load_hf_model()
+        if not self._loaded or self.model is None or self.processor is None:
+            raise RuntimeError("HuggingFace VLM failed to load.")
+        messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        text = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(text=[text], images=None, padding=True,
+                                return_tensors="pt").to(self.model.device)
+        with torch.no_grad():
+            output = self.model.generate(**inputs, max_new_tokens=max_new_tokens)
+        response = self.processor.decode(
+            output[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
+        return response
+
 
 class OllamaQueryAnalyzer:
     """Query analyzer using Ollama REST API."""
@@ -8368,28 +8392,175 @@ QUERY_CONCEPT_MAP = [
     (r"\bsurrogate\b.*\bmelt\s+pool\b", "ai_surrogate", "melt_pool"),
     (r"\bdigital\s+twin\b.*\bprocess\s+optimization\b", "digital_twin", "laser_power"),
 ]
+# ============================================================================
+# TRANSFORMER VLM REASONING TAB (replaces Microtransformer #2)
+# ============================================================================
+# Uses the multi-billion parameter VLM selected in the sidebar (Ollama or HF)
+# to perform grounded scientific reasoning over a graph path, with the
+# manuscript context (figures + LaTeX) injected as evidence.
+# ============================================================================
 
-def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: DomainOntology) -> None:
-    st.subheader("🧠 Microtransformer KG‑RAG (LatentMoE) Reasoning")
-    st.markdown("""
-    Select a **source** and **target** concept to extract the shortest path in the graph.
-    The path is encoded as a token sequence, and a **Mixture‑of‑Experts Transformer** 
-    (LatentMoE) computes per‑token expert assignments. The visualisations show which 
-    latent reasoning experts are activated along the path, revealing the underlying 
-    reasoning patterns.
-    """)
+def _call_vlm_for_reasoning(
+    prompt: str,
+    backend: str,
+    model_tag: str,
+    max_tokens: int = 2048,
+) -> str:
+    """Unified VLM call - routes to Ollama HTTP or HuggingFace pipeline."""
+    if backend == "ollama":
+        ollama_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        is_large = any(x in model_tag for x in ["30b", "32b", "70b"])
+        payload = {
+            "model": model_tag,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": 0.25,
+                "top_p": 0.9,
+                "num_predict": max_tokens,
+                **({"num_ctx": 16384} if is_large else {}),
+            },
+        }
+        resp = requests.post(f"{ollama_url}/api/generate", json=payload, timeout=300)
+        resp.raise_for_status()
+        return resp.json().get("response", "")
+    else:
+        # HuggingFace path - reuse the SAME multi-billion VLM the sidebar
+        # selected (LaserVLMContextAnalyzer), driven text-in/text-out so the
+        # reasoning tab does not require an attached image. We avoid the
+        # LLMQueryAnalyzerFactory's text-only LocalLLMQueryAnalyzer here because
+        # the sidebar's HF option is a vision-language model (Qwen2.5-VL-32B)
+        # that won't load via AutoModelForCausalLM.
+        analyzer = LaserVLMContextAnalyzer(backend="hf", model_name=model_tag)
+        return analyzer._generate_text(prompt, max_new_tokens=max_tokens)
+
+
+def _parse_vlm_reasoning_json(raw: str) -> Dict[str, Any]:
+    """Defensive JSON extraction from VLM output (handles fences, prose, etc.)."""
+    if not raw or not raw.strip():
+        return {}
+    candidate = raw
+    # Strip markdown fences
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", candidate, re.S | re.I)
+    if fence:
+        candidate = fence.group(1)
+    else:
+        brace = re.search(r"\{.*\}", candidate, re.S)
+        if brace:
+            candidate = brace.group(0)
+    # Repair common sins
+    candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+    candidate = candidate.replace("'", '"')
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        # Last resort: return the raw text under a 'reasoning' key
+        return {"reasoning": raw, "activated_domains": {}, "parse_failed": True}
+
+
+def _build_transformer_prompt(
+    path_nodes: List[str],
+    path_edges: List[Dict[str, Any]],
+    ontology: DomainOntology,
+    manuscript_context: str,
+    selected_finding: str,
+    source: str,
+    target: str,
+) -> str:
+    """Assemble the rich prompt for the VLM."""
+    nl = "\n"
+
+    # Path description
+    path_desc = []
+    for i, node in enumerate(path_nodes):
+        defn = ontology.get_definition(node) if node in ontology.concepts else ""
+        ctype = ontology.get_concept_type(node).value if node in ontology.concepts else "general"
+        path_desc.append(f"  [{i}] {node}  (type={ctype})")
+        if defn:
+            path_desc.append(f"       |- {defn[:160]}")
+    path_str = nl.join(path_desc)
+
+    edges_str = []
+    for e in path_edges:
+        edges_str.append(
+            f"  {e['source']} --[{e['rel_type']}, conf={e['confidence']:.2f}]--> {e['target']}"
+        )
+    edges_joined = nl.join(edges_str) if edges_str else "  (no explicit ontology edges - inferred path)"
+
+    # Manuscript context (truncated to keep prompt budget sane)
+    ctx_block = ""
+    if manuscript_context:
+        ctx_block = nl + nl + "=== MANUSCRIPT CONTEXT (figures + LaTeX from your uploaded paper) ===" + nl
+        ctx_block += manuscript_context[:3500] + nl
+        ctx_block += "=== END MANUSCRIPT CONTEXT ===" + nl
+
+    finding_block = ""
+    if selected_finding:
+        finding_block = nl + f"MANUSCRIPT FINDING TO BRIDGE: {selected_finding}" + nl
+
+    prompt = f"""You are an expert in laser processing of CoCrFeNi multi-principal element alloys.
+You are given a reasoning path through a scientific concept graph and must explain the physics
+connecting the SOURCE concept to the TARGET concept. You have access to the authors' manuscript
+(figures + LaTeX notes) as ground-truth evidence.
+
+SOURCE CONCEPT: {source}
+TARGET CONCEPT: {target}
+
+PATH NODES (in traversal order):
+{path_str}
+
+PATH EDGES (ontology relationships):
+{edges_joined}
+{finding_block}
+{ctx_block}
+
+TASK - return ONLY a single JSON object with these exact keys:
+{{
+  "reasoning": "2-3 paragraph scientific explanation of how the source physically leads to the target along this path. Cite specific manuscript evidence where relevant.",
+  "activated_domains": {{
+    "thermodynamics": <float 0-1>,
+    "alloy_chemistry": <float 0-1>,
+    "laser_processing": <float 0-1>,
+    "meltpool_dynamics": <float 0-1>,
+    "phasefield_microstructure": <float 0-1>,
+    "ai_surrogate_digitaltwin": <float 0-1>
+  }},
+  "causal_chain": ["step 1", "step 2", "step 3", ...],
+  "key_insights": ["insight 1", "insight 2", ...],
+  "manuscript_evidence_used": ["quote or paraphrase from manuscript that grounds the reasoning"]
+}}
+
+Rules:
+- activated_domains values must sum to approximately 1.0 (soft-normalized attention over the 6 QDWA pillars).
+- causal_chain should be 3-6 short phrases tracing the physical mechanism.
+- If the manuscript context does not contain relevant evidence, set manuscript_evidence_used to [] and note the gap in reasoning.
+- Return ONLY the JSON object, no prose, no markdown fences."""
+    return prompt
+
+
+def render_transformer_vlm_reasoning_tab(
+    analysis_data: Dict, ontology: DomainOntology
+) -> None:
+    """Transformer VLM Reasoning tab - replaces the old Microtransformer #2."""
+    st.subheader("🧠 Transformer VLM Reasoning (Multi-Billion Parameter)")
+    st.markdown(
+        "Uses the **multi-billion parameter VLM** selected in the sidebar "
+        "(Ollama or HuggingFace) to perform grounded scientific reasoning "
+        "over a graph path. The VLM receives the path, the ontology "
+        "definitions, **and your manuscript context** (figures + LaTeX "
+        "uploaded in the sidebar) to produce a physics-grounded explanation."
+    )
 
     nx_graph = analysis_data["nx_graph"]
     valid_concepts = analysis_data["valid_concepts"]
-    concept_abstract_map = analysis_data["concept_abstract_map"]
 
     if nx_graph.number_of_nodes() < 2:
-        st.warning("Graph has fewer than 2 nodes. Cannot run Microtransformer.")
+        st.warning("Graph has fewer than 2 nodes. Build the graph first.")
         return
 
-    # =====================================================================
-    # FIX: Build extended reasoning graph (document graph + ontology + causal chains)
-    # =====================================================================
+    # ------------------------------------------------------------------
+    # Build extended reasoning graph (document graph + ontology)
+    # ------------------------------------------------------------------
     reasoning_graph = nx_graph.copy()
     for name, node in ontology.concepts.items():
         if name not in reasoning_graph:
@@ -8397,7 +8568,7 @@ def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: DomainOnto
                 name,
                 concept_type=node.concept_type.value,
                 definition=node.definition,
-                frequency=0
+                frequency=0,
             )
     for rel in ontology.relationships:
         if rel.source in reasoning_graph and rel.target in reasoning_graph:
@@ -8413,117 +8584,99 @@ def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: DomainOnto
                 )
     all_concepts = sorted(set(reasoning_graph.nodes()))
 
-    # Pre-fill source/target from last query analysis if available
-    default_source = None
-    default_target = None
-    last_analysis = st.session_state.get('last_query_analysis')
+    # ------------------------------------------------------------------
+    # Source / target selection
+    # ------------------------------------------------------------------
+    default_source = default_target = None
+    last_analysis = st.session_state.get("last_query_analysis")
     if last_analysis is not None:
-        explicit = last_analysis.explicitly_mentioned
-        inferred = last_analysis.inferred_concepts
-        candidates = explicit + inferred
-        # pick first two that exist in all_concepts
+        candidates = list(last_analysis.explicitly_mentioned) + list(
+            getattr(last_analysis, "inferred_concepts", [])
+        )
         selected = [c for c in candidates if c in all_concepts]
         if len(selected) >= 2:
-            default_source = selected[0]
-            default_target = selected[1]
+            default_source, default_target = selected[0], selected[1]
         elif len(selected) == 1:
             default_source = selected[0]
-            # try to find a second from graph neighbors or ontology
-            if selected[0] in nx_graph:
-                neighbors = list(nx_graph.neighbors(selected[0]))
-                for n in neighbors:
-                    if n in all_concepts and n != selected[0]:
-                        default_target = n
-                        break
-            if default_target is None:
-                for c in all_concepts:
-                    if c != selected[0]:
-                        default_target = c
-                        break
 
-    # --- MANUSCRIPT ASPECT INJECTION ---
+    col1, col2 = st.columns(2)
+    with col1:
+        source = st.selectbox(
+            "Source Concept",
+            all_concepts,
+            index=all_concepts.index(default_source) if default_source in all_concepts else 0,
+            key="tf_source_select",
+        )
+    with col2:
+        target = st.selectbox(
+            "Target Concept",
+            all_concepts,
+            index=all_concepts.index(default_target) if default_target in all_concepts else (1 if len(all_concepts) > 1 else 0),
+            key="tf_target_select",
+        )
+
+    # ------------------------------------------------------------------
+    # Manuscript finding injection (bridging aspect)
+    # ------------------------------------------------------------------
     MANUSCRIPT_FINDINGS = [
         "The Canonical Polyadic Decomposition of the CALPHAD-derived Gibbs thermodynamic data tensor extracts quadratic thermal curvature and oscillatory composition factors, enabling a physics-preserving quadratic expansion that captures the energetic inversion between LIQUID and FCC phases during rapid thermal cycling.",
         "The phase-conditioned composition tensor defines the initial chemical state of LIQUID and FCC phases, dictating elemental partitioning, composition-dependent interfacial energy, and KKS phase equilibrium constraints during multicomponent diffusion.",
         "The moving Gaussian heat source models the laser thermal cycle, where elevating laser power scales peak temperatures while increasing scan speed reduces thermal penetration depth and shifts the thermal gradient downstream.",
         "Surface-tension gradients driven by extreme laser thermal and compositional gradients induce Marangoni thermocapillary convection, generating velocity fields that dictate melt pool morphology and depth.",
         "The non-isothermal Allen-Cahn equation governs the evolution of the LIQUID-FCC diffuse interface, coupling the quadratic Gibbs free energy driving force with tetrakaidecahedron grain geometry to resolve solidification kinetics and microstructure evolution.",
-        "The transformer-inspired surrogate employs cross-attention regularized by Gaussian locality and composition similarity to interpolate phase-field datasets, achieving a computational speedup while preserving melt pool morphology for digital twin applications."
+        "The transformer-inspired surrogate employs cross-attention regularized by Gaussian locality and composition similarity to interpolate phase-field datasets, achieving a computational speedup while preserving melt pool morphology for digital twin applications.",
     ]
-
-    col1, col2 = st.columns(2)
-    with col1:
-        # Source/Target are inherited ONLY from the Scopus graph
-        source = st.selectbox("Source Concept (from Graph)", all_concepts, 
-                              index=all_concepts.index(default_source) if default_source in all_concepts else 0, 
-                              key="mt_source_select")
-    with col2:
-        target = st.selectbox("Target Concept (from Graph)", all_concepts, 
-                              index=all_concepts.index(default_target) if default_target in all_concepts else (1 if len(all_concepts)>1 else 0), 
-                              key="mt_target_select")
-
-    st.markdown("#### 📝 Inject Manuscript Finding (Bridging Aspect)")
-    st.caption("Select a finding from your manuscript. This acts as a contextual lens, bridging the Scopus-derived Source and Target concepts through specific latent experts.")
-    selected_finding = st.selectbox("Select a manuscript finding:", [""] + MANUSCRIPT_FINDINGS, key="mt_ms_finding_select")
-
-    # NEW: Toggle for context-awareness (A/B Testing)
-    use_context = st.checkbox(
-        "Enable Manuscript Context (Context-Aware Routing)",
-        value=True,
-        key="mt_use_context",
-        help="ON: inject the manuscript finding into the LatentMoE forward pass. OFF: run the baseline path with generic Scopus graph embeddings only."
+    selected_finding = st.selectbox(
+        "📝 Inject Manuscript Finding (Bridging Aspect)",
+        ["(none)"] + MANUSCRIPT_FINDINGS,
+        key="tf_ms_finding_select",
     )
+    if selected_finding == "(none)":
+        selected_finding = ""
 
-    if selected_finding:
-        st.session_state['last_mt_query'] = selected_finding
+    # ------------------------------------------------------------------
+    # VLM backend status (read from sidebar selection)
+    # ------------------------------------------------------------------
+    vlm_backend = st.session_state.get("selected_vlm_backend", "ollama")
+    vlm_model = st.session_state.get("selected_vlm_model", "qwen2.5:7b")
+    manuscript_ctx = st.session_state.get("vlm_combined_context", "")
+    n_uploaded_figs = len(st.session_state.get("vlm_image_inputs", []))
 
-    # Optional advanced settings
-    with st.expander("⚙️ Model Settings"):
-        d_model = st.slider("d_model", 32, 128, 96, step=16, key="mt_d_model")
-        latent_dim = st.slider("latent_dim", 8, 64, 24, step=4, key="mt_latent_dim")
-        n_experts = st.slider("Number of experts", 16, 48, 32, step=4, key="mt_n_experts")
-        top_k = st.slider("Top‑K experts per token", 1, 8, 4, step=1, key="mt_top_k")
-        num_heads = st.slider("Transformer heads", 2, 8, 4, step=1, key="mt_num_heads")
-        num_layers = st.slider("Transformer layers", 1, 4, 2, step=1, key="mt_num_layers")
-        cmap_name = st.selectbox("Colormap", list(SUPPORTED_COLORMAPS.keys()), index=0, key="mt_cmap_name")
-        theme_name = st.selectbox("Theme", list(THEME_PRESETS.keys()), index=0, key="mt_theme_name")
-        show_sankey = st.checkbox("Show Sankey diagram", value=True, key="mt_show_sankey")
-        show_chord = st.checkbox("Show Chord diagram (if available)", value=False, key="mt_show_chord")
+    with st.expander("🖥️ VLM Backend & Manuscript Context", expanded=False):
+        if vlm_backend == "ollama":
+            st.success(f"🦙 Using Ollama model: `{vlm_model}`")
+        else:
+            st.info(f"🤗 Using HuggingFace model: `{vlm_model}`")
+        if manuscript_ctx:
+            st.caption(f"📎 Manuscript context loaded: {len(manuscript_ctx)} chars, {n_uploaded_figs} figure(s)")
+            st.text(manuscript_ctx[:400] + ("..." if len(manuscript_ctx) > 400 else ""))
+        else:
+            st.warning(
+                "⚠️ No manuscript context. Upload figures + LaTeX in the sidebar "
+                "and click 'Process Manuscript with VLM' to ground the reasoning."
+            )
+
+    # ------------------------------------------------------------------
+    # Model settings
+    # ------------------------------------------------------------------
+    with st.expander("⚙️ Reasoning Settings"):
+        max_tokens = st.slider("Max output tokens", 512, 4096, 2048, step=256, key="tf_max_tokens")
+        st.slider("Temperature (display only - Ollama uses 0.25)", 0.0, 1.0, 0.25, step=0.05, key="tf_temperature")
 
     if source == target:
         st.warning("Source and target must be different.")
         return
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # VISUAL CONTEXT INJECTION — reads pre-processed manuscript context from the
-    # sidebar hub. Upload figures + LaTeX once in the sidebar, click "Process
-    # Manuscript with VLM", and the combined context + averaged embedding are
-    # injected here into both the LatentMoE routing and the GraphRAG prompt.
-    # ──────────────────────────────────────────────────────────────────────────
-    st.markdown("#### 🖼️ Visual Context Injection")
-    vlm_context = st.session_state.get("vlm_combined_context", "")
-    vlm_embedding = st.session_state.get("vlm_combined_embedding", None)
-
-    if vlm_context:
-        st.success("✅ Manuscript VLM context is active and will be injected into the LatentMoE routing and GraphRAG.")
-        with st.expander("Preview VLM Context"):
-            st.text(vlm_context[:800] + ("..." if len(vlm_context) > 800 else ""))
-            st.caption(f"Total context length: {len(vlm_context)} chars")
-    else:
-        st.info("💡 Upload figures and LaTeX in the sidebar and click 'Process Manuscript with VLM' to enable context-aware routing.")
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # SIMULATION PHASE
-    # ──────────────────────────────────────────────────────────────────────────
-    if st.button("🔍 Run Microtransformer Path Analysis", type="primary", key="mt_run_btn"):
-        if source == target:
-            st.warning("Source and target must be different.")
-            return
-
-        # Path resolution: document graph → ontology inference → semantic bridge
+    # ------------------------------------------------------------------
+    # Run button
+    # ------------------------------------------------------------------
+    if st.button("🚀 Run Transformer VLM Reasoning", type="primary", key="tf_run_btn"):
+        # 1. Find path
         path_nodes = None
         try:
-            path_nodes = nx.shortest_path(reasoning_graph, source=source, target=target, weight='weight')
+            path_nodes = nx.shortest_path(
+                reasoning_graph, source=source, target=target, weight="weight"
+            )
         except nx.NetworkXNoPath:
             pass
 
@@ -8533,359 +8686,235 @@ def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: DomainOnto
                 path_nodes = inferred_paths[0]
 
         if path_nodes is None:
-            try:
-                embed_model = load_embedding_model()
-                with torch.no_grad():
-                    src_emb = embed_model.encode([source], convert_to_numpy=True)[0]
-                    tgt_emb = embed_model.encode([target], convert_to_numpy=True)[0]
-                    sim = float(cosine_similarity([src_emb], [tgt_emb])[0][0])
-                if sim > 0.3:
-                    path_nodes = [source, target]
-                    if not reasoning_graph.has_edge(source, target):
-                        reasoning_graph.add_edge(
-                            source, target,
-                            weight=sim, cooccurrence=0, semantic=sim,
-                            edge_type='semantic_bridge', inferred=True, confidence=sim
-                        )
-                    st.info(f"No multi-hop path found. Using direct semantic bridge (similarity: {sim:.3f}).")
-                else:
-                    st.error(f"No reasoning path exists between '{source}' and '{target}'. The concepts are too semantically distant (sim={sim:.3f}).")
-                    return
-            except Exception as e:
-                st.error(f"No path found between '{source}' and '{target}'. Error: {e}")
-                return
+            st.error(f"No reasoning path exists between '{source}' and '{target}'.")
+            return
 
-        st.success(f"Reasoning path: {' → '.join(path_nodes)}")
+        st.success(f"🔗 Reasoning path ({len(path_nodes)} nodes): {' → '.join(path_nodes)}")
 
-        # Heuristic LatentMoE (always works — no training checkpoint required)
-        reasoning_engine = LatentReasoningEngine()
-        analysis_results = reasoning_engine.analyze_path(ontology, path_nodes)
-
-        n_experts = len(reasoning_engine.expert_names)
-        routing_np = np.zeros((len(path_nodes), n_experts))
-        for i, node in enumerate(path_nodes):
-            acts = []
-            if i > 0:
-                acts.append(analysis_results[i - 1]['expert_activations'])
-            if i < len(path_nodes) - 1:
-                acts.append(analysis_results[i]['expert_activations'])
-            if acts:
-                for j, expert in enumerate(reasoning_engine.expert_names):
-                    routing_np[i, j] = np.mean([a[expert] for a in acts])
+        # 2. Collect edge metadata
+        path_edges = []
+        for i in range(len(path_nodes) - 1):
+            u, v = path_nodes[i], path_nodes[i + 1]
+            edge_data = reasoning_graph.get_edge_data(u, v)
+            rel_type = "influences"
+            confidence = 0.5
+            if edge_data:
+                rel_type = edge_data.get("edge_type", "influences")
+                confidence = edge_data.get("confidence", 0.5)
             else:
-                routing_np[i, :] = 1.0 / n_experts
+                for rel in ontology.relationships:
+                    if rel.source == u and rel.target == v:
+                        rel_type = rel.rel_type.value
+                        confidence = rel.confidence
+                        break
+            path_edges.append({
+                "source": u, "target": v,
+                "rel_type": rel_type, "confidence": confidence,
+            })
 
-        # Optional: Neural LatentMoE (only if all path nodes are in document graph)
-        neural_routing = None
-        if all(n in valid_concepts for n in path_nodes):
+        # 3. Build prompt and call VLM
+        prompt = _build_transformer_prompt(
+            path_nodes=path_nodes,
+            path_edges=path_edges,
+            ontology=ontology,
+            manuscript_context=manuscript_ctx,
+            selected_finding=selected_finding,
+            source=source,
+            target=target,
+        )
+
+        raw_response = ""
+        with st.spinner(f"🧠 Calling {vlm_model} ({vlm_backend}) - this may take 30-90s for large models..."):
             try:
-                node_seq = [valid_concepts.index(n) for n in path_nodes]
-                edge_types = []
-                for i in range(len(path_nodes) - 1):
-                    u, v = path_nodes[i], path_nodes[i + 1]
-                    edge_data = reasoning_graph.get_edge_data(u, v)
-                    if edge_data:
-                        etype = edge_data.get('edge_type', 'semantic')
-                        try:
-                            rel = RelationshipType(etype)
-                        except ValueError:
-                            rel = RelationshipType.SEMANTIC
-                        edge_types.append(RELATIONSHIP_TO_IDX.get(rel.name, 0))
-                    else:
-                        edge_types.append(0)
-                node_seq_t = torch.tensor([node_seq], dtype=torch.long)
-                edge_seq_t = torch.tensor([edge_types], dtype=torch.long)
-                with torch.no_grad():
-                    model = LatentMoEKGExtractor(
-                        num_nodes=len(valid_concepts),
-                        num_edge_types=NUM_EDGE_TYPES,
-                        d_model=d_model,
-                        latent_dim=latent_dim,
-                        n_experts=n_experts,
-                        top_k=top_k,
-                        num_heads=num_heads,
-                        num_layers=num_layers
-                    )
-                    # Inject VLM visual context into the source node (token 0)
-                    # using the pre-processed combined embedding from the sidebar
-                    # manuscript hub. context_proj inside the model maps
-                    # context_dim(=384) -> d_model.
-                    _mt_ctx = vlm_embedding  # Use the pre-processed combined embedding from sidebar
-                    _ctx_kwargs = {}
-                    if _mt_ctx is not None:
-                        try:
-                            _ctx_t = torch.tensor(np.asarray(_mt_ctx), dtype=torch.float32).unsqueeze(0)
-                            _ctx_kwargs["context_emb"] = _ctx_t
-                        except Exception as _e:
-                            st.caption(f"⚠️ VLM context tensor build failed: {_e}")
-                    _, routing_weights = model(node_seq_t, edge_seq_t, **_ctx_kwargs)
-                neural_routing = routing_weights.squeeze(0).numpy()
-                st.caption("🧠 Neural LatentMoE also computed on document-graph subset. Heuristic engine guarantees full ontology coverage.")
+                raw_response = _call_vlm_for_reasoning(
+                    prompt=prompt,
+                    backend=vlm_backend,
+                    model_tag=vlm_model,
+                    max_tokens=max_tokens,
+                )
+                parsed = _parse_vlm_reasoning_json(raw_response)
             except Exception as e:
-                st.caption(f"⚠️ Neural LatentMoE skipped: {e}")
+                st.error(f"VLM call failed: {e}")
+                parsed = {"reasoning": f"Error: {e}", "activated_domains": {}, "parse_failed": True}
 
-        st.session_state['mt_results'] = {
-            'routing_np': routing_np,
-            'token_labels': path_nodes,
-            'expert_labels': reasoning_engine.expert_names,
-            'path_nodes': path_nodes,
-            'source': source,
-            'target': target,
-            'theme_name': theme_name,
-            'cmap_name': cmap_name,
-            'show_sankey': show_sankey,
-            'show_chord': show_chord,
-            'n_experts': n_experts,
-            'd_model': d_model,
-            'latent_dim': latent_dim,
-            'top_k': top_k,
-            'num_heads': num_heads,
-            'num_layers': num_layers,
-            'selected_finding': selected_finding,
-            'use_context': use_context,
-            'timestamp': datetime.now().isoformat(),
-            'neural_routing': neural_routing,
+        # 4. Cache results
+        st.session_state["tf_results"] = {
+            "path_nodes": path_nodes,
+            "path_edges": path_edges,
+            "source": source,
+            "target": target,
+            "parsed": parsed,
+            "raw_response": raw_response,
+            "selected_finding": selected_finding,
+            "timestamp": datetime.now().isoformat(),
+            "vlm_model": vlm_model,
+            "vlm_backend": vlm_backend,
         }
-        st.success("✅ LatentMoE reasoning complete! See visualizations below.")
+        st.success("✅ Transformer VLM reasoning complete!")
         st.rerun()
-# ──────────────────────────────────────────────────────────────────────────
-    # VISUALIZATION PHASE: runs whenever postprocessing settings change
-    # ──────────────────────────────────────────────────────────────────────────
-    if 'mt_results' not in st.session_state:
-        st.info("👆 Click **Run Microtransformer Path Analysis** above to generate results, then customize visualizations below.")
+
+    # ------------------------------------------------------------------
+    # Visualization phase (runs whenever results are cached)
+    # ------------------------------------------------------------------
+    if "tf_results" not in st.session_state:
+        st.info("👆 Select source/target and click **Run Transformer VLM Reasoning** above.")
         return
 
-    # Retrieve cached simulation results
-    mt = st.session_state['mt_results']
-    routing_np = mt['routing_np']
-    token_labels = mt['token_labels']
-    expert_labels = mt['expert_labels']
-    path_nodes = mt['path_nodes']
-    theme_name = mt['theme_name']
-    cmap_name = mt['cmap_name']
-    show_sankey = mt['show_sankey']
-    show_chord = mt['show_chord']
+    tf = st.session_state["tf_results"]
+    path_nodes = tf["path_nodes"]
+    path_edges = tf["path_edges"]
+    parsed = tf["parsed"]
+    source, target = tf["source"], tf["target"]
 
-    # Show cached result summary
-    mode_badge = "🟢 Context-Aware" if mt.get('use_context', True) else "⚪ Baseline (context off)"
-    st.markdown(f"**Cached Result:** `{mt['source']}` → `{mt['target']}` | Path: `{' → '.join(path_nodes)}` | Experts: {len(expert_labels)} | {mode_badge}")
-    if st.button("🗑️ Clear cached results", key="mt_clear_cache"):
-        del st.session_state['mt_results']
+    # Header badge
+    st.markdown(
+        f"**Path:** `{source}` → `{target}`  |  "
+        f"**VLM:** `{tf['vlm_model']}` ({tf['vlm_backend']})  |  "
+        f"**Nodes:** {len(path_nodes)}"
+    )
+    if st.button("🗑️ Clear cached results", key="tf_clear_cache"):
+        del st.session_state["tf_results"]
         st.rerun()
 
-    # ── Postprocessing customization (can be changed without rerunning sim) ──
-    post_params = render_microtransformer_postprocessing_panel()
+    # ------------------------------------------------------------------
+    # 1. Scientific reasoning (main output)
+    # ------------------------------------------------------------------
+    st.markdown("### 💡 VLM Scientific Reasoning")
+    reasoning_text = parsed.get("reasoning", "(no reasoning returned)")
+    if parsed.get("parse_failed"):
+        st.warning("⚠️ VLM output could not be parsed as JSON - showing raw text.")
+        st.markdown(reasoning_text)
+    else:
+        st.markdown(reasoning_text)
 
-    # Visualisations
-    theme = THEME_PRESETS.get(theme_name, THEME_PRESETS["Bright (Default)"])
-    cmap_scale = plotly_continuous_scale(cmap_name, n=12)
+    # Key insights
+    insights = parsed.get("key_insights", [])
+    if insights:
+        st.markdown("#### 🔑 Key Insights")
+        for ins in insights:
+            st.markdown(f"- {ins}")
 
-    # 1. Heatmap — uses postprocessing colormap
-    heatmap_cmap = post_params.get("cmap", "RdYlBu_r")
-    fig_heat = px.imshow(
-        routing_np,
-        labels=dict(x="Expert", y="Token", color="Activation"),
-        x=expert_labels,
-        y=token_labels,
-        title="Token‑wise Expert Activation",
-        color_continuous_scale=heatmap_cmap,
-        aspect="auto"
+    # Causal chain
+    causal_chain = parsed.get("causal_chain", [])
+    if causal_chain:
+        st.markdown("#### ⛓️ Causal Chain")
+        chain_html = " → ".join(
+            [f"<span style='background:#e0f2fe;padding:4px 10px;border-radius:6px;"
+             f"margin:0 2px;font-family:monospace;'>{step}</span>" for step in causal_chain]
+        )
+        st.markdown(chain_html, unsafe_allow_html=True)
+
+    # Manuscript evidence
+    evidence = parsed.get("manuscript_evidence_used", [])
+    if evidence:
+        st.markdown("#### 📚 Manuscript Evidence Used")
+        for ev in evidence:
+            st.markdown(f"> {ev}")
+
+    # ------------------------------------------------------------------
+    # 2. Physics-domain activation (from VLM's self-reported attention)
+    # ------------------------------------------------------------------
+    st.markdown("### 🎯 Physics-Domain Activation (VLM Self-Report)")
+    st.caption(
+        "The VLM was asked to distribute attention across the 6 QDWA pillars. "
+        "Values reflect the model's own assessment of which physics domains "
+        "are most relevant to this reasoning path."
     )
-    fig_heat.update_traces(
-        hovertemplate="<b>Token:</b> %{y}<br><b>Expert:</b> %{x}<br><b>Activation:</b> %{z:.3f}<extra></extra>"
-    )
-    fig_heat.update_layout(
-        title=dict(
-            text="Token‑wise Expert Activation",
-            font=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=post_params.get("title_size", 15),
-                color=theme.get("font", "#000000")
-            )
-        ),
-        font=dict(
-            family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-            size=post_params.get("font_size", 11),
-            color=theme.get("font", "#000000")
-        ),
-        margin=dict(l=100, r=60, t=80, b=120),
-    )
-    fig_heat = apply_chart_style(fig_heat, theme=theme, is_axial=False, chart_type="heatmap", override_cmap=heatmap_cmap)
-    st.plotly_chart(fig_heat, use_container_width=True)
+    activated = parsed.get("activated_domains", {})
+    if activated:
+        # Normalize to sum to 1 (in case VLM didn't)
+        total = sum(activated.values()) or 1.0
+        normalized = {k: v / total for k, v in activated.items()}
 
-    # 2. Bar chart — FIXED: no legend overlap, proper trace naming + legend toggle
-    avg_per_expert = routing_np.mean(axis=0)
-
-    # ─── NEW: Legend toggle checkbox ───
-    show_bar_legend = st.checkbox(
-        "Show legend",
-        value=False,  # Default OFF (cleaner look)
-        key="mt_bar_show_legend",
-        help="Toggle the 'Avg Activation' legend on/off",
-    )
-    # ───────────────────────────────────
-
-    fig_bar = go.Figure()
-    fig_bar.add_trace(go.Bar(
-        x=expert_labels,
-        y=avg_per_expert,
-        name="Avg Activation",  # ← Meaningful trace name
-        marker_color=cmap_scale[:len(expert_labels)],
-        text=[f"{v:.3f}" for v in avg_per_expert],
-        textposition=post_params.get("bar_text_position", "outside"),
-        textfont=dict(
-            family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-            size=post_params.get("bar_text_size", 10),
-            color=theme.get("font", "#000000")
-        ),
-        hovertemplate="<b>%{x}</b><br>Avg Activation: %{y:.3f}<extra></extra>"
-    ))
-
-    fig_bar.update_layout(
-        title=dict(
-            text="Average Expert Activation (across all tokens)",
-            font=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=post_params.get("title_size", 15),
-                color=theme.get("font", "#000000")
-            )
-        ),
-        xaxis_title="Expert",
-        yaxis_title="Activation",
-        xaxis_tickangle=-45,
-        xaxis=dict(
-            tickfont=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=max(8, post_params.get("font_size", 11) - 2)
-            )
-        ),
-        yaxis=dict(
-            tickfont=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=max(8, post_params.get("font_size", 11) - 2)
-            ),
-            range=[0, max(avg_per_expert) * 1.15]
-        ),
-        margin=dict(l=60, r=60, t=80, b=120),
-        paper_bgcolor=theme.get("plotly_paper", "#ffffff"),
-        plot_bgcolor=theme.get("plotly_bg", "#ffffff"),
-    )
-
-    fig_bar = apply_chart_style(fig_bar, theme=theme, chart_type="bar")
-
-    # ─── CRITICAL FIX: Re-apply showlegend AFTER apply_chart_style ───
-    # apply_chart_style() overrides showlegend with viz_show_legend from session state.
-    # We must set it again here to respect the checkbox value.
-    fig_bar.update_layout(showlegend=show_bar_legend)
-    # ──────────────────────────────────────────────────────────────────
-
-    st.plotly_chart(fig_bar, use_container_width=True)# 3. Sankey diagram — FIXED: pure dark text, no stroke blur
-    if show_sankey:
-        n_tokens = len(token_labels)
-        n_experts_actual = len(expert_labels)
-
-        sources, targets, values = [], [], []
-        for i in range(n_tokens):
-            for j in range(n_experts_actual):
-                val = routing_np[i, j]
-                if val > 0.01:
-                    sources.append(i)
-                    targets.append(n_tokens + j)
-                    values.append(val)
-
-        node_labels = token_labels + expert_labels
-
-        # Build node colors: pink for tokens, colormap for experts
-        token_colors = [theme.get("highlight_bg", "#ff6b6b")] * n_tokens
-        expert_colors = cmap_scale[:n_experts_actual]
-        node_colors = token_colors + expert_colors
-
-        # Build link colors with opacity
-        link_colors = [
-            f"rgba(100,100,100,{post_params.get('sankey_link_opacity', 0.4)})"
-            for _ in range(len(sources))
-        ]
-
-        fig_sankey = go.Figure(data=[go.Sankey(
-            arrangement="perpendicular",
-            node=dict(
-                pad=post_params.get("sankey_node_pad", 20),
-                thickness=post_params.get("sankey_node_thickness", 20),
-                line=dict(color="black", width=0.5),
-                label=node_labels,
-                color=node_colors,
-            ),
-            link=dict(
-                source=sources,
-                target=targets,
-                value=values,
-                color=link_colors,
-                hovertemplate="<b>%{source.label}</b> → <b>%{target.label}</b><br>"
-                "Activation: %{value:.4f}<extra></extra>",
-            ),
-        )])
-
-        # ─── CRITICAL FIX: Force pure dark font, disable stroke blur ───
-        dark_font_color = "#1e293b"  # Slate-800: pure dark, no stroke needed
-
-        fig_sankey.update_layout(
-            title=dict(
-                text="Token‑to‑Expert Flow (Sankey)",
-                font=dict(
-                    family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                    size=post_params.get("title_size", 15),
-                    color=dark_font_color,
-                ),
-            ),
-            # Layout-level font overrides Sankey's default white+stroke
-            font=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=max(11, post_params.get("font_size", 11) - 1),
-                color=dark_font_color,
-            ),
-            paper_bgcolor=theme.get("plotly_paper", "#ffffff"),
-            plot_bgcolor=theme.get("plotly_bg", "#ffffff"),
-            margin=dict(l=100, r=100, t=80, b=80),
+        # Bar chart
+        df_act = pd.DataFrame([
+            {
+                "Domain": CATEGORY_DISPLAY.get(k, k),
+                "Activation": normalized.get(k, 0.0),
+                "Color": CATEGORY_COLORS.get(k, "#888"),
+            }
+            for k in SIX_CATEGORIES
+        ])
+        fig_bar = px.bar(
+            df_act, x="Domain", y="Activation",
+            color="Domain",
+            color_discrete_map={
+                CATEGORY_DISPLAY.get(k, k): CATEGORY_COLORS.get(k, "#888")
+                for k in SIX_CATEGORIES
+            },
+            text=df_act["Activation"].apply(lambda x: f"{x:.2f}"),
+        )
+        fig_bar.update_layout(
+            yaxis_range=[0, 1.0],
+            xaxis_tickangle=-30,
+            height=380,
             showlegend=False,
+            margin=dict(l=40, r=20, t=30, b=80),
         )
+        fig_bar.update_traces(textposition="outside")
+        st.plotly_chart(fig_bar, use_container_width=True)
 
-        # Additional trace-level override to kill any remaining stroke
-        fig_sankey.update_traces(
-            selector=dict(type='sankey'),
-            textfont=dict(
-                family=post_params.get("font_family", "Inter, Segoe UI, Roboto, sans-serif"),
-                size=max(11, post_params.get("font_size", 11) - 1),
-                color=dark_font_color,
-            ),
+        # Radar overlay
+        categories_closed = [CATEGORY_DISPLAY.get(k, k) for k in SIX_CATEGORIES] + [CATEGORY_DISPLAY.get(SIX_CATEGORIES[0], SIX_CATEGORIES[0])]
+        values_closed = [normalized.get(k, 0.0) for k in SIX_CATEGORIES] + [normalized.get(SIX_CATEGORIES[0], 0.0)]
+        fig_radar = go.Figure()
+        fig_radar.add_trace(go.Scatterpolar(
+            r=values_closed, theta=categories_closed,
+            fill="toself",
+            fillcolor="rgba(59,130,246,0.25)",
+            line=dict(color="#3b82f6", width=2),
+            name="VLM Attention",
+        ))
+        fig_radar.update_layout(
+            polar=dict(radialaxis=dict(visible=True, range=[0, 1.0])),
+            height=420, showlegend=False,
+            title="VLM Physics-Domain Attention Radar",
         )
+        st.plotly_chart(fig_radar, use_container_width=True)
+    else:
+        st.info("VLM did not return domain activation scores.")
 
-        st.plotly_chart(fig_sankey, use_container_width=True)# 4. Chord diagram (fallback to heatmap if not available)
-    if show_chord:
-        st.markdown("#### Chord Diagram (Token↔Expert Flow)")
-        render_chord_diagram(token_labels, routing_np, theme=theme)
+    # ------------------------------------------------------------------
+    # 3. Path graph visualization (pyvis)
+    # ------------------------------------------------------------------
+    st.markdown("### 🕸️ Reasoning Path Graph")
+    try:
+        from pyvis.network import Network
+        subgraph = reasoning_graph.subgraph(path_nodes).copy()
+        net = Network(height="500px", width="100%", directed=True, notebook=False, cdn_resources="remote")
+        net.barnes_hut(gravity=-1500, central_gravity=0.2, spring_length=150, spring_strength=0.05, damping=0.8)
 
-    # 5. Interpretation
-    st.subheader("🧐 Scientific Interpretation")
-    top_experts = []
-    for i, token in enumerate(token_labels):
-        expert_activations = routing_np[i]
-        top_indices = expert_activations.argsort()[-3:][::-1]
-        top_labels = [expert_labels[idx] for idx in top_indices]
-        top_experts.append(f"**{token}** → {', '.join(top_labels)}")
-    st.markdown("**Top‑3 experts per token:**")
-    for te in top_experts:
-        st.markdown(te)
+        # Highlight source/target
+        for node in path_nodes:
+            defn = ontology.get_definition(node) or ""
+            is_endpoint = node in (source, target)
+            size = 35 if is_endpoint else 20
+            color = "#ef4444" if node == source else ("#10b981" if node == target else "#3b82f6")
+            net.add_node(
+                node, label=node.replace("_", " ").title(),
+                size=size, color=color,
+                title=f"<b>{node}</b><br>{defn[:200]}",
+                font={"size": 14 if is_endpoint else 11, "color": "#ffffff", "bold": is_endpoint},
+            )
+        for e in path_edges:
+            net.add_edge(
+                e["source"], e["target"],
+                label=e["rel_type"].replace("_", " "),
+                width=max(1, e["confidence"] * 4),
+                color="#64748b",
+                font={"size": 10, "align": "middle"},
+                arrows="to",
+            )
+        html_content = net.generate_html()
+        st.components.v1.html(html_content, height=520, scrolling=True)
+    except Exception as e:
+        st.warning(f"Path graph rendering failed: {e}")
 
-    overall_dominant = expert_labels[np.argmax(avg_per_expert)]
-    st.markdown(f"**Overall dominant expert:** {overall_dominant} (avg activation {np.max(avg_per_expert):.3f})")
-
-    st.markdown("""
-    The latent experts represent specialised reasoning patterns in laser‑MPEA science.
-    Higher activation indicates that the model relies on that expert's 'knowledge'
-    when processing the corresponding token in the path. This can highlight which
-    physical phenomena (e.g., Marangoni flow, phase‑field kinetics, thermodynamics)
-    are most relevant to the relationship between source and target.
-    """)
+    # ------------------------------------------------------------------
+    # 4. Raw VLM output (debug)
+    # ------------------------------------------------------------------
+    with st.expander("🔍 Raw VLM Output (debug)"):
+        st.code(tf.get("raw_response", ""), language="text")
 
 
 # ============================================================================
@@ -14809,7 +14838,7 @@ def main() -> None:
         ]
         if has_reasoning:
             tab_names.append("🧠 Reasoning Dashboard")
-        tab_names.append("🧠 Microtransformer #2")
+        tab_names.append("🧠 Transformer VLM Reasoning")
         tab_names.append("🤖 LLM-Guided Q&A")
         tab_names.append("🔢 Quantitative NER (LatentMoE Aftermath)")
         tabs = st.tabs(tab_names)
@@ -15341,11 +15370,14 @@ def main() -> None:
                         "Rebuild graph with ontology enabled."
                     )
 
-        # Microtransformer tab
+        # Transformer VLM Reasoning tab
         tab_idx += 1
         with tabs[tab_idx]:
             if st.session_state.analysis_data is not None and "ontology" in st.session_state.analysis_data:
-                render_microtransformer_kg_rag_tab(st.session_state.analysis_data, st.session_state.analysis_data["ontology"])
+                render_transformer_vlm_reasoning_tab(
+                    st.session_state.analysis_data,
+                    st.session_state.analysis_data["ontology"]
+                )
             else:
                 st.info("Please build the concept graph with ontology enabled first.")
 
